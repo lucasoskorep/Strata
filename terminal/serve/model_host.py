@@ -315,11 +315,20 @@ class ModelHost:
 
     # ------------------------------------------------------------------ status
     def model_list(self) -> list[dict]:
+        """Every model's entries with its state: what the member's own Service lists when it is loaded, plus its own
+        entry and its aliases when it is not (an unloaded Service lists nothing, and a config with an image model
+        lists only that): the listing and GET /v1/models/<name> answer every configured name, loaded or not."""
         data = []
         for m in self.members:
-            entries = m.svc.model_list() or [{"id": m.name, "object": "model", "owned_by": "strata"}]
             state = ("loading" if self.switching == m.name else
                      "loaded" if self.active == m.name and m.svc.loaded() else "unloaded")
+            entries = list(m.svc.model_list())
+            listed = {e.get("id") for e in entries}
+            if m.name not in listed:
+                entries.insert(0, {"id": m.name, "object": "model", "owned_by": "strata"})
+            for alias in m.svc.aliases or ():
+                if alias not in listed:
+                    entries.append({"id": alias, "object": "model", "owned_by": "strata", "alias_of": m.name})
             for e in entries:
                 if e.get("id") == m.name or e.get("alias_of") == m.name:     # not the image model a config may add
                     e = {**e, "status": {"value": state}}

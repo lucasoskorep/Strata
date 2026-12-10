@@ -456,7 +456,8 @@ loaded model, which answers as it does on its own server. `POST /v1/load {"model
 running requests, unloads the loaded model and loads the other one; requests for the old model get **503**
 `model_switching` with `Retry-After` meanwhile. If the new model cannot load, the old one is loaded again and the answer
 is **503** `model_load_failed` with the reason. `POST /v1/unload {"model": "NAME"}` unloads one. `GET /v1/models` lists
-every model as `loaded` or `unloaded`; the other GET routes (`/health`, `/props`, `/metrics`, ...) answer for the loaded
+every model and its aliases as `loaded` or `unloaded`, and `GET /v1/models/NAME` retrieves any configured name, loaded
+or not; the other GET routes (`/health`, `/props`, `/metrics`, ...) answer for the loaded
 model, or for the one named by `?model=NAME`. Every model must use the same API key: give it to the server, not in one
 model's config. Each model's own settings (its reasoning-effort words, `env_to_user`, `engine_ready_s`) are in force while
 it holds the GPU. A switch costs what a start of the other model costs, plus the unload of the loaded one.

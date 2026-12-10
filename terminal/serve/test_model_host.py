@@ -1,7 +1,9 @@
 """Several models behind one port (serve/model_host.py, server.py --models): the models file, routing by model name,
-switching (drain, unload, load, rollback) and the HTTP answers, with fake engines (no GPU)."""
+switching (drain, unload, load, rollback), the router's request bodies and the HTTP answers, with fake engines
+(no GPU)."""
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -337,6 +339,99 @@ class CommandLine(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=30)
+
+
+CRLF = b"\r\n"
+
+
+def _chunked(data: bytes, size: int = 7) -> bytes:
+    """The body as Transfer-Encoding: chunked pieces (the framing serve/test_chunked_body.py sends)."""
+    out = b""
+    for i in range(0, len(data), size):
+        piece = data[i:i + size]
+        out += b"%x" % len(piece) + CRLF + piece + CRLF
+    return out + b"0" + CRLF + CRLF
+
+
+class RouterBodies(Base):
+    """The router reads every POST body to find its "model" and hands it on (model_host.Router._route/_delegate):
+    what arrives at the member is exactly what the client sent - chunked (#893), malformed, multi-megabyte, over the
+    limit - and GET /v1/models/<name> answers every configured name, loaded or not."""
+
+    def setUp(self):
+        self.a, self.b = member("qwen-a", "Answer from A."), member("ink-b", "Answer from B.", aliases=["inkling"])
+        self.big = member("qwen-big", "Answer from A.")
+        self.big.svc.engine.max_context = 8 << 20            # a byte tokenizer reads a 1 MiB prompt as ~1M tokens
+        self.start([self.a, self.b, self.big])
+
+    def send_raw(self, head: bytes, body: bytes):
+        """-> (status, JSON body) of one raw request on a fresh connection, as serve/test_chunked_body.py does."""
+        with socket.create_connection(("127.0.0.1", self.httpd.server_address[1]), timeout=20) as s:
+            s.sendall(head + body)
+            s.shutdown(socket.SHUT_WR)
+            data = b""
+            while True:
+                piece = s.recv(65536)
+                if not piece:
+                    break
+                data += piece
+        status = int(data.split(b" ", 2)[1])
+        payload = data.split(CRLF + CRLF, 1)[1]
+        return status, (json.loads(payload) if payload.strip().startswith(b"{") else payload)
+
+    def chat_head(self, extra: bytes = b"") -> bytes:
+        return (b"POST /v1/chat/completions HTTP/1.1" + CRLF + b"Host: 127.0.0.1" + CRLF +
+                b"Content-Type: application/json" + CRLF + b"Connection: close" + CRLF + extra + CRLF)
+
+    def test_a_chunked_body_reaches_its_model_whole(self):
+        req = json.dumps({"model": "inkling", "messages": [{"role": "user", "content": "hi"}],
+                          "max_tokens": 64, "reasoning_effort": "none"}).encode()
+        status, body = self.send_raw(self.chat_head(b"Transfer-Encoding: chunked" + CRLF), _chunked(req))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["choices"][0]["message"]["content"], "Answer from B.")
+        self.assertEqual(self.host.active, "ink-b")          # the alias resolved, and that model took the GPU
+
+    def test_a_malformed_chunked_body_is_a_400_and_loads_nothing(self):
+        status, body = self.send_raw(self.chat_head(b"Transfer-Encoding: chunked" + CRLF),
+                                     b"zz" + CRLF + b"{}" + CRLF + b"0" + CRLF + CRLF)
+        self.assertEqual(status, 400, body)
+        self.assertIn("chunk", body["error"]["message"])
+        self.assertIsNone(self.host.active)                  # nothing was loaded for a body that never arrived
+
+    def test_an_oversized_body_is_a_413_and_the_router_answers_it(self):
+        import serve.server as server_mod
+        old = server_mod.CHUNKED_BODY_MAX
+        server_mod.CHUNKED_BODY_MAX = 1000
+        self.addCleanup(setattr, server_mod, "CHUNKED_BODY_MAX", old)
+        status, body = self.send_raw(self.chat_head(b"Transfer-Encoding: chunked" + CRLF),
+                                     b"FFFFFFFF" + CRLF)     # announces 4 GiB: refused before it is read
+        self.assertEqual(status, 413, body)
+        self.assertIn("error", body)
+        self.assertIsNone(self.host.active)                  # refused before anything was loaded
+
+    def test_a_multi_megabyte_body_reaches_its_model_whole(self):
+        req = {"model": "qwen-big", "messages": [{"role": "user", "content": "x" * (1 << 20)}],
+               "max_tokens": 64, "reasoning_effort": "none"}
+        body = json.dumps(req).encode()
+        head = self.chat_head(b"Content-Length: %d" % len(body) + CRLF)
+        status, got = self.send_raw(head, body)
+        self.assertEqual(status, 200, str(got)[:300])
+        self.assertEqual(got["choices"][0]["message"]["content"], "Answer from A.")
+        self.assertEqual(self.host.active, "qwen-big")
+
+    def test_models_list_and_retrieve_names_of_unloaded_models(self):
+        listed = {m["id"]: m["status"]["value"] for m in self.request("/v1/models")[1]["data"]}
+        self.assertEqual(listed, {"qwen-a": "unloaded", "ink-b": "unloaded", "inkling": "unloaded",
+                                  "qwen-big": "unloaded"})
+        code, body, _ = self.request("/v1/models/inkling")   # an alias of a model that never loaded
+        self.assertEqual((code, body["id"], body["alias_of"], body["status"]["value"]),
+                         (200, "inkling", "ink-b", "unloaded"))
+        code, body, _ = self.request("/v1/models/nope")
+        self.assertEqual((code, body["error"]["code"]), (404, "model_not_found"))
+        self.assertEqual(self.request("/v1/load", {"model": "ink-b"})[0], 200)
+        listed = {m["id"]: m["status"]["value"] for m in self.request("/v1/models")[1]["data"]}
+        self.assertEqual(listed, {"qwen-a": "unloaded", "ink-b": "loaded", "inkling": "loaded",
+                                  "qwen-big": "unloaded"})
 
 
 if __name__ == "__main__":
